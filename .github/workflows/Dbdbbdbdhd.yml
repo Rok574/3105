@@ -1,0 +1,67 @@
+name: Build from ZIP URL
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: "Direct URL to the source .zip (must be publicly downloadable)"
+        required: true
+        type: string
+      build_deb:
+        description: "Also build the jailbroken .deb"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Download and unpack source ZIP
+        env:
+          ZIP_URL: ${{ inputs.zip_url }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/src.zip" "$ZIP_URL"
+          unzip -q "$RUNNER_TEMP/src.zip" -d "$RUNNER_TEMP/src"
+          # The zip may have a top-level folder; find the directory holding the Makefile + Tweak.m
+          MAKEFILE="$(find "$RUNNER_TEMP/src" -maxdepth 3 -name Makefile -not -path '*/XLegacyPrefs/*' | head -n1)"
+          if [ -z "$MAKEFILE" ] || [ ! -f "$(dirname "$MAKEFILE")/Tweak.m" ]; then
+            echo "::error::Could not find a project Makefile next to Tweak.m inside the zip"
+            exit 1
+          fi
+          echo "SRC_DIR=$(dirname "$MAKEFILE")" >> "$GITHUB_ENV"
+
+      - name: Install Theos
+        run: |
+          brew install ldid make dpkg
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Fetch iPhoneOS SDK
+        run: |
+          git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
+          cp -R /tmp/sdks/iPhoneOS14.5.sdk "$THEOS/sdks/"
+
+      - name: Build sideload dylib (non-jailbroken)
+        working-directory: ${{ env.SRC_DIR }}
+        run: |
+          make clean SIDELOAD=1 || true
+          make SIDELOAD=1
+          mkdir -p sideload
+          DYLIB="$(find .theos/obj -name 'XLegacyTranslator.dylib' -type f | head -n1)"
+          test -n "$DYLIB"
+          cp "$DYLIB" sideload/XLegacyTranslator.dylib
+
+      - name: Build rootful .deb (jailbroken)
+        if: ${{ inputs.build_deb }}
+        working-directory: ${{ env.SRC_DIR }}
+        run: make clean package SIDELOAD=0 FINALPACKAGE=1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XLegacyTranslator
+          path: |
+            ${{ env.SRC_DIR }}/sideload/XLegacyTranslator.dylib
+            ${{ env.SRC_DIR }}/packages/*.deb
