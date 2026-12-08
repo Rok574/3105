@@ -1,122 +1,35 @@
 
-name: Build Delta Network Logger
+name: Build Delta Network Logger (iOS 27)
 
 on:
   workflow_dispatch:
-    inputs:
-      zip_url:
-        description: "Direct HTTPS URL to source ZIP"
-        required: true
-        type: string
-      scheme:
-        description: "Optional Xcode scheme"
-        required: false
-        type: string
-        default: ""
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-latest
 
     steps:
-      - name: Download ZIP
-        shell: bash
-        env:
-          ZIP_URL: ${{ inputs.zip_url }}
-        run: |
-          set -euo pipefail
-          curl -fL --retry 3 "$ZIP_URL" \
-            -o "$RUNNER_TEMP/input.zip"
-          mkdir "$RUNNER_TEMP/input"
-          unzip -q "$RUNNER_TEMP/input.zip" \
-            -d "$RUNNER_TEMP/input"
+      - name: Check out source
+        uses: actions/checkout@v4
 
-      - name: Find Xcode project
-        id: project
-        shell: bash
-        run: |
-          ROOT="$RUNNER_TEMP/input"
-          PROJECT=$(find "$ROOT" -name '*.xcodeproj' -print -quit)
-          WORKSPACE=$(find "$ROOT" -name '*.xcworkspace' -print -quit)
-
-          if [ -n "$WORKSPACE" ]; then
-            echo "type=workspace" >> "$GITHUB_OUTPUT"
-            echo "path=$WORKSPACE" >> "$GITHUB_OUTPUT"
-          elif [ -n "$PROJECT" ]; then
-            echo "type=project" >> "$GITHUB_OUTPUT"
-            echo "path=$PROJECT" >> "$GITHUB_OUTPUT"
-          else
-            echo "type=source" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Build existing Xcode project
-        if: steps.project.outputs.type != 'source'
-        shell: bash
-        env:
-          PROJECT_TYPE: ${{ steps.project.outputs.type }}
-          PROJECT_PATH: ${{ steps.project.outputs.path }}
-          REQUESTED_SCHEME: ${{ inputs.scheme }}
-        run: |
-          set -euo pipefail
-
-          if [ "$PROJECT_TYPE" = "workspace" ]; then
-            TARGET=(-workspace "$PROJECT_PATH")
-          else
-            TARGET=(-project "$PROJECT_PATH")
-          fi
-
-          SCHEME="$REQUESTED_SCHEME"
-
-          if [ -z "$SCHEME" ]; then
-            SCHEME=$(xcodebuild -list -json \
-              "${TARGET[@]}" |
-              python3 -c '
-          import json,sys
-          d=json.load(sys.stdin)
-          k="workspace" if "workspace" in d else "project"
-          print((d[k].get("schemes") or [""])[0])
-          ')
-          fi
-
-          test -n "$SCHEME"
-
-          xcodebuild "${TARGET[@]}" \
-            -scheme "$SCHEME" \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
-            CODE_SIGNING_ALLOWED=NO build
-
-          mkdir -p output
-          ditto -c -k \
-            "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" \
-            output/Build.zip
-
-      - name: Build standalone Swift logger
-        if: steps.project.outputs.type == 'source'
+      - name: Select installed Xcode
         shell: bash
         run: |
           set -euo pipefail
+          xcode-select -p
+          xcodebuild -version
+          xcodebuild -showsdks
 
-          ROOT="$RUNNER_TEMP/input"
-          SOURCE=$(find "$ROOT" \
-            -name 'DeltaNetworkLogger.swift' -print -quit)
+      - name: Install XcodeGen
+        run: brew install xcodegen
 
-          if [ -z "$SOURCE" ]; then
-            echo "No compatible Swift source or Xcode project found."
-            exit 1
-          fi
-
-          brew install xcodegen
-
-          mkdir -p "$RUNNER_TEMP/project"
-          cd "$RUNNER_TEMP/project"
-
-          cp "$SOURCE" .
+      - name: Generate iOS framework project
+        shell: bash
+        run: |
+          set -euo pipefail
 
           cat > project.yml <<'SPEC'
           name: DeltaNetworkLogger
@@ -133,14 +46,24 @@ jobs:
               settings:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.delta.debug.networklogger
+                  PRODUCT_NAME: DeltaNetworkLogger
                   MACH_O_TYPE: mh_dylib
                   SKIP_INSTALL: NO
                   DEFINES_MODULE: YES
                   SWIFT_VERSION: '5.0'
+                  IPHONEOS_DEPLOYMENT_TARGET: '12.0'
+                  TARGETED_DEVICE_FAMILY: '1,2'
+                  ARCHS: arm64
+                  ONLY_ACTIVE_ARCH: YES
                   CODE_SIGNING_ALLOWED: NO
           SPEC
 
           xcodegen generate
+
+      - name: Build device dylib
+        shell: bash
+        run: |
+          set -euo pipefail
 
           xcodebuild \
             -project DeltaNetworkLogger.xcodeproj \
@@ -148,18 +71,38 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
-            CODE_SIGNING_ALLOWED=NO build
+            -derivedDataPath "$RUNNER_TEMP/DeltaDerivedData" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            IPHONEOS_DEPLOYMENT_TARGET=12.0 \
+            CODE_SIGNING_ALLOWED=NO \
+            build
 
-          mkdir -p "$GITHUB_WORKSPACE/output"
+          FRAMEWORK="$RUNNER_TEMP/DeltaDerivedData/Build/Products/Release-iphoneos/DeltaNetworkLogger.framework"
+          BINARY="$FRAMEWORK/DeltaNetworkLogger"
 
-          ditto -c -k --sequesterRsrc \
-            "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/DeltaNetworkLogger.framework" \
-            "$GITHUB_WORKSPACE/output/DeltaNetworkLogger.zip"
+          test -f "$BINARY"
+          file "$BINARY"
+          lipo -verify_arch arm64 "$BINARY"
 
-      - name: Upload artifacts
+          mkdir -p "$RUNNER_TEMP/package"
+
+          cp "$BINARY" "$RUNNER_TEMP/package/DeltaNetworkLogger.dylib"
+
+          file "$RUNNER_TEMP/package/DeltaNetworkLogger.dylib"
+          lipo -verify_arch arm64 "$RUNNER_TEMP/package/DeltaNetworkLogger.dylib"
+
+          cd "$RUNNER_TEMP/package"
+
+          zip -q "$GITHUB_WORKSPACE/DeltaNetworkLogger-iOS27-DYLIB.zip" \
+            DeltaNetworkLogger.dylib
+
+          unzip -l "$GITHUB_WORKSPACE/DeltaNetworkLogger-iOS27-DYLIB.zip"
+
+      - name: Upload compiled dylib ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Delta-Network-Logger
-          path: output/*
+          name: DeltaNetworkLogger-iOS27-DYLIB
+          path: DeltaNetworkLogger-iOS27-DYLIB.zip
           if-no-files-found: error
+          compression-level: 0
