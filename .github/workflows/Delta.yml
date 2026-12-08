@@ -3,6 +3,11 @@ name: Build Delta Network Logger (iOS 27)
 
 on:
   workflow_dispatch:
+    inputs:
+      source_zip_url:
+        description: "Direct HTTPS download URL for the source ZIP"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -12,22 +17,52 @@ jobs:
     runs-on: macos-latest
 
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
+      - name: Download source ZIP
+        shell: bash
+        env:
+          SOURCE_ZIP_URL: ${{ inputs.source_zip_url }}
+        run: |
+          set -euo pipefail
 
-      - name: Select installed Xcode
+          if [[ "$SOURCE_ZIP_URL" != https://* ]]; then
+            echo "::error::Please provide a direct HTTPS ZIP URL."
+            exit 1
+          fi
+
+          curl --fail --location --silent --show-error \
+            --retry 3 \
+            "$SOURCE_ZIP_URL" \
+            -o "$RUNNER_TEMP/source.zip"
+
+          mkdir -p "$RUNNER_TEMP/source"
+          unzip -q "$RUNNER_TEMP/source.zip" -d "$RUNNER_TEMP/source"
+
+          echo "Downloaded and extracted source ZIP."
+          find "$RUNNER_TEMP/source" -maxdepth 3 -type f | head -100
+
+      - name: Locate Swift source
         shell: bash
         run: |
           set -euo pipefail
-          xcode-select -p
-          xcodebuild -version
-          xcodebuild -showsdks
+
+          SOURCE_FILE="$(find "$RUNNER_TEMP/source" \
+            -type f -name 'DeltaNetworkLogger.swift' \
+            -print -quit)"
+
+          if [[ -z "$SOURCE_FILE" ]]; then
+            echo "::error::DeltaNetworkLogger.swift was not found inside the ZIP."
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/build-source"
+          cp "$SOURCE_FILE" "$GITHUB_WORKSPACE/build-source/DeltaNetworkLogger.swift"
 
       - name: Install XcodeGen
         run: brew install xcodegen
 
       - name: Generate iOS framework project
         shell: bash
+        working-directory: build-source
         run: |
           set -euo pipefail
 
@@ -62,8 +97,12 @@ jobs:
 
       - name: Build device dylib
         shell: bash
+        working-directory: build-source
         run: |
           set -euo pipefail
+
+          xcode-select -p
+          xcodebuild -version
 
           xcodebuild \
             -project DeltaNetworkLogger.xcodeproj \
@@ -86,20 +125,25 @@ jobs:
           lipo -verify_arch arm64 "$BINARY"
 
           mkdir -p "$RUNNER_TEMP/package"
-
           cp "$BINARY" "$RUNNER_TEMP/package/DeltaNetworkLogger.dylib"
 
           file "$RUNNER_TEMP/package/DeltaNetworkLogger.dylib"
           lipo -verify_arch arm64 "$RUNNER_TEMP/package/DeltaNetworkLogger.dylib"
+
+      - name: Create single dylib ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
 
           cd "$RUNNER_TEMP/package"
 
           zip -q "$GITHUB_WORKSPACE/DeltaNetworkLogger-iOS27-DYLIB.zip" \
             DeltaNetworkLogger.dylib
 
+          echo "Final ZIP contents:"
           unzip -l "$GITHUB_WORKSPACE/DeltaNetworkLogger-iOS27-DYLIB.zip"
 
-      - name: Upload compiled dylib ZIP
+      - name: Upload compiled dylib
         uses: actions/upload-artifact@v4
         with:
           name: DeltaNetworkLogger-iOS27-DYLIB
