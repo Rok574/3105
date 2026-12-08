@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       source_zip_url:
-        description: "Direct HTTPS download URL for the source ZIP"
+        description: "Direct HTTPS URL to the source ZIP"
         required: true
         type: string
 
@@ -37,8 +37,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/source"
           unzip -q "$RUNNER_TEMP/source.zip" -d "$RUNNER_TEMP/source"
 
-          echo "Downloaded and extracted source ZIP."
-          find "$RUNNER_TEMP/source" -maxdepth 3 -type f | head -100
+          echo "Source ZIP downloaded and extracted."
+          find "$RUNNER_TEMP/source" -maxdepth 4 -type f | head -100
 
       - name: Locate Swift source
         shell: bash
@@ -46,19 +46,27 @@ jobs:
           set -euo pipefail
 
           SOURCE_FILE="$(find "$RUNNER_TEMP/source" \
-            -type f -name 'DeltaNetworkLogger.swift' \
+            -type f \
+            -name 'DeltaNetworkLogger.swift' \
             -print -quit)"
 
           if [[ -z "$SOURCE_FILE" ]]; then
-            echo "::error::DeltaNetworkLogger.swift was not found inside the ZIP."
+            echo "::error::DeltaNetworkLogger.swift was not found in the source ZIP."
             exit 1
           fi
 
           mkdir -p "$GITHUB_WORKSPACE/build-source"
-          cp "$SOURCE_FILE" "$GITHUB_WORKSPACE/build-source/DeltaNetworkLogger.swift"
+
+          cp "$SOURCE_FILE" \
+            "$GITHUB_WORKSPACE/build-source/DeltaNetworkLogger.swift"
+
+          echo "Found source: $SOURCE_FILE"
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install xcodegen
 
       - name: Generate iOS framework project
         shell: bash
@@ -68,16 +76,20 @@ jobs:
 
           cat > project.yml <<'SPEC'
           name: DeltaNetworkLogger
+
           options:
             bundleIdPrefix: com.delta.debug
             deploymentTarget:
               iOS: '12.0'
+
           targets:
             DeltaNetworkLogger:
               type: framework
               platform: iOS
+
               sources:
                 - DeltaNetworkLogger.swift
+
               settings:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.delta.debug.networklogger
@@ -95,6 +107,8 @@ jobs:
 
           xcodegen generate
 
+          test -f DeltaNetworkLogger.xcodeproj/project.pbxproj
+
       - name: Build device dylib
         shell: bash
         working-directory: build-source
@@ -103,6 +117,7 @@ jobs:
 
           xcode-select -p
           xcodebuild -version
+          xcodebuild -showsdks
 
           xcodebuild \
             -project DeltaNetworkLogger.xcodeproj \
@@ -120,30 +135,49 @@ jobs:
           FRAMEWORK="$RUNNER_TEMP/DeltaDerivedData/Build/Products/Release-iphoneos/DeltaNetworkLogger.framework"
           BINARY="$FRAMEWORK/DeltaNetworkLogger"
 
-          test -f "$BINARY"
+          if [[ ! -f "$BINARY" ]]; then
+            echo "::error::Compiled framework binary was not found."
+            exit 1
+          fi
+
+          echo "Checking compiled binary..."
           file "$BINARY"
-          lipo -verify_arch arm64 "$BINARY"
+
+          # Correct lipo argument order:
+          lipo "$BINARY" -verify_arch arm64
 
           mkdir -p "$RUNNER_TEMP/package"
-          cp "$BINARY" "$RUNNER_TEMP/package/DeltaNetworkLogger.dylib"
 
+          cp "$BINARY" \
+            "$RUNNER_TEMP/package/DeltaNetworkLogger.dylib"
+
+          echo "Checking final dylib..."
           file "$RUNNER_TEMP/package/DeltaNetworkLogger.dylib"
-          lipo -verify_arch arm64 "$RUNNER_TEMP/package/DeltaNetworkLogger.dylib"
 
-      - name: Create single dylib ZIP
+          lipo "$RUNNER_TEMP/package/DeltaNetworkLogger.dylib" -verify_arch arm64
+
+      - name: Create single output ZIP
         shell: bash
         run: |
           set -euo pipefail
 
           cd "$RUNNER_TEMP/package"
 
-          zip -q "$GITHUB_WORKSPACE/DeltaNetworkLogger-iOS27-DYLIB.zip" \
+          zip -q \
+            "$GITHUB_WORKSPACE/DeltaNetworkLogger-iOS27-DYLIB.zip" \
             DeltaNetworkLogger.dylib
 
-          echo "Final ZIP contents:"
+          echo "Verifying ZIP contents..."
           unzip -l "$GITHUB_WORKSPACE/DeltaNetworkLogger-iOS27-DYLIB.zip"
 
-      - name: Upload compiled dylib
+          FILE_COUNT="$(unzip -Z1 "$GITHUB_WORKSPACE/DeltaNetworkLogger-iOS27-DYLIB.zip" | wc -l | tr -d ' ')"
+
+          if [[ "$FILE_COUNT" != "1" ]]; then
+            echo "::error::Output ZIP must contain exactly one file."
+            exit 1
+          fi
+
+      - name: Upload compiled dylib ZIP
         uses: actions/upload-artifact@v4
         with:
           name: DeltaNetworkLogger-iOS27-DYLIB
