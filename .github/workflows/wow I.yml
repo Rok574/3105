@@ -1,0 +1,120 @@
+name: Build IPA from source zip link
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: 'Direct link to the source .zip'
+        required: true
+      app_name:
+        description: 'App name (only used when the zip has no .xcodeproj)'
+        default: 'iPolyBuzz'
+      bundle_id:
+        description: 'Bundle ID (only used when the zip has no .xcodeproj)'
+        default: 'com.example.ipolybuzz'
+      ios_target:
+        description: 'Minimum iOS version (only used when the zip has no .xcodeproj)'
+        default: '17.0'
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Download and unzip source
+        env:
+          ZIP_URL: ${{ inputs.zip_url }}
+        run: |
+          URL="$ZIP_URL"
+          # Dropbox: force direct download
+          URL="${URL/dl=0/dl=1}"
+          # GitHub blob link -> raw
+          URL=$(echo "$URL" | sed -E 's#github.com/([^/]+/[^/]+)/blob/#github.com/\1/raw/#')
+          echo "Downloading source zip..."
+          curl -fL --retry 3 -o source.zip "$URL"
+          file source.zip | grep -qi "zip archive" || { echo "::error::That link didn't return a zip file (use a direct download link)"; exit 1; }
+          rm -rf _src && mkdir _src
+          unzip -q source.zip -d _src
+          rm -rf _src/__MACOSX
+
+      - name: Prepare Xcode project
+        id: proj
+        env:
+          APP: ${{ inputs.app_name }}
+          BUNDLE: ${{ inputs.bundle_id }}
+          IOS: ${{ inputs.ios_target }}
+        run: |
+          XCPROJ=$(find _src -maxdepth 4 -name "*.xcodeproj" -not -path "*/Pods/*" | head -n1)
+          if [ -n "$XCPROJ" ]; then
+            echo "Found existing project: $XCPROJ"
+            SCHEME=$(xcodebuild -list -json -project "$XCPROJ" | python3 -c "import json,sys; print(json.load(sys.stdin)['project']['schemes'][0])")
+            echo "project=$XCPROJ" >> "$GITHUB_OUTPUT"
+            echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
+            echo "name=$SCHEME" >> "$GITHUB_OUTPUT"
+          else
+            echo "No .xcodeproj in zip, generating one with XcodeGen"
+            brew install xcodegen
+            cat > project.yml <<EOF
+          name: $APP
+          targets:
+            $APP:
+              type: application
+              platform: iOS
+              deploymentTarget: "$IOS"
+              sources: [_src]
+              info:
+                path: _gen/Info.plist
+                properties:
+                  CFBundleDisplayName: $APP
+                  UILaunchScreen: {}
+                  UIApplicationSceneManifest:
+                    UIApplicationSupportsMultipleScenes: false
+                  UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: $BUNDLE
+                  SWIFT_VERSION: "5.0"
+                  MARKETING_VERSION: "1.0"
+                  CURRENT_PROJECT_VERSION: "1"
+          EOF
+            xcodegen generate
+            echo "project=$APP.xcodeproj" >> "$GITHUB_OUTPUT"
+            echo "scheme=$APP" >> "$GITHUB_OUTPUT"
+            echo "name=$APP" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project "${{ steps.proj.outputs.project }}" \
+            -scheme "${{ steps.proj.outputs.scheme }}" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log
+
+      - name: Package IPA
+        run: |
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n1)
+          [ -d "$APP_PATH" ] || { echo "::error::No .app produced"; exit 1; }
+          rm -rf Payload && mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qr "${{ steps.proj.outputs.name }}.ipa" Payload
+          ls -lh *.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.proj.outputs.name }}-ipa
+          path: '*.ipa'
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: build.log
