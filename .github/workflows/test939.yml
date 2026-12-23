@@ -1,0 +1,84 @@
+name: Build Cloud12 Unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: "Direct download URL to Cloud12.zip"
+        required: true
+        type: string
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Download and extract source zip
+        env:
+          ZIP_URL: ${{ inputs.zip_url }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$ZIP_URL" =~ ^https?:// ]]; then
+            echo "Error: zip_url must start with http:// or https://"
+            exit 1
+          fi
+          rm -rf src source.zip
+          curl -fSL --retry 3 "$ZIP_URL" -o source.zip
+          mkdir -p src
+          unzip -o -q source.zip -d src
+          PROJ_DIR="$(dirname "$(find src -name project.yml | head -n 1)")"
+          if [ -z "$PROJ_DIR" ] || [ ! -f "$PROJ_DIR/project.yml" ]; then
+            echo "Error: project.yml not found inside downloaded zip"
+            exit 1
+          fi
+          echo "PROJ_DIR=$PROJ_DIR" >> "$GITHUB_ENV"
+          echo "Found project at: $PROJ_DIR"
+
+      - name: Install XcodeGen and CocoaPods
+        run: |
+          set -euo pipefail
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          command -v pod >/dev/null 2>&1 || brew install cocoapods
+
+      - name: Generate Xcode project and install pods
+        run: |
+          set -euo pipefail
+          cd "$PROJ_DIR"
+          xcodegen generate
+          pod install --repo-update
+
+      - name: Build unsigned Release app
+        run: |
+          set -euo pipefail
+          cd "$PROJ_DIR"
+          xcodebuild \
+            -workspace Cloud12.xcworkspace \
+            -scheme Cloud12 \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            IPHONEOS_DEPLOYMENT_TARGET=12.0 \
+            ENABLE_BITCODE=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO
+
+      - name: Package Cloud12.ipa
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find "$PROJ_DIR/build" -path "*/Release-iphoneos/Cloud12.app" -type d | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: Cloud12.app not found"
+            exit 1
+          fi
+          rm -rf Payload Cloud12.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/Cloud12.app
+          zip -qr Cloud12.ipa Payload
+
+      - name: Upload Cloud12.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cloud12-unsigned-ipa
+          path: Cloud12.ipa
+          if-no-files-found: error
